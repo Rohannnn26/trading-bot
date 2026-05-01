@@ -4,66 +4,66 @@ import pickle
 from datetime import datetime
 
 from sklearn.preprocessing import LabelEncoder
-from imblearn.over_sampling import SMOTE
+from sklearn.utils.class_weight import compute_class_weight
 
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Dense
+from tensorflow.keras.layers import Dense, LSTM, Dropout
+
+WINDOW_SIZE = 15
+
+def create_sequences(X, y, window_size):
+    """Create overlapping sequences for LSTM training."""
+    Xs, ys = [], []
+    for i in range(len(X) - window_size):
+        Xs.append(X.iloc[i : i + window_size].values)
+        ys.append(y.iloc[i + window_size])
+    return np.array(Xs), np.array(ys)
 
 print("Loading dataset...")
 df = pd.read_csv("final_data.csv")
-
 df["date"] = pd.to_datetime(df["date"], format="%d-%m-%Y")
 
-# -----------------------------
 # Split train / test by date
-# -----------------------------
 train_start = pd.to_datetime("01-12-2025", format="%d-%m-%Y")
 train_end = pd.to_datetime("21-02-2026", format="%d-%m-%Y")
-
 test_start = pd.to_datetime("22-02-2026", format="%d-%m-%Y")
 test_end = pd.to_datetime("16-03-2026", format="%d-%m-%Y")
 
-train_df = df[(df["date"] >= train_start) & (df["date"] <= train_end)]
-test_df = df[(df["date"] >= test_start) & (df["date"] <= test_end)]
+train_df = df[(df["date"] >= train_start) & (df["date"] <= train_end)].reset_index(drop=True)
+test_df = df[(df["date"] >= test_start) & (df["date"] <= test_end)].reset_index(drop=True)
 
-# -----------------------------
-# Count trading days
-# -----------------------------
-train_days = train_df["date"].nunique()
-test_days = test_df["date"].nunique()
+print(f"Training days: {train_df['date'].nunique()}")
+print(f"Testing days: {test_df['date'].nunique()}")
 
-print(f"Training days: {train_days}")
-print(f"Testing days: {test_days}")
-
-# -----------------------------
 # Feature / target split
-# -----------------------------
-feature_cols = [c for c in df.columns if c not in ["date","time","price","label"]]
+feature_cols = [c for c in df.columns if c not in ["date", "time", "price", "label"]]
 
-X_train = train_df[feature_cols]
-y_train = train_df["label"]
+X_train_raw = train_df[feature_cols]
+y_train_raw = train_df["label"]
 
-# encode labels
+# Encode labels
 encoder = LabelEncoder()
-y_train_enc = encoder.fit_transform(y_train)
+y_train_enc = pd.Series(encoder.fit_transform(y_train_raw))
 
-# -----------------------------
-# Balance classes with SMOTE
-# -----------------------------
-print("Applying SMOTE balancing...")
-smote = SMOTE(random_state=42)
+print(f"Creating sequences of window size {WINDOW_SIZE}...")
+X_train_seq, y_train_seq = create_sequences(X_train_raw, y_train_enc, WINDOW_SIZE)
 
-X_train_bal, y_train_bal = smote.fit_resample(X_train, y_train_enc)
+print(f"Sequence shape: {X_train_seq.shape}")
+print(f"Label shape: {y_train_seq.shape}")
 
-print("Balanced class distribution:")
-print(pd.Series(y_train_bal).value_counts())
+# Compute class weights to handle imbalance
+print("Computing class weights...")
+classes = np.unique(y_train_seq)
+weights = compute_class_weight(class_weight='balanced', classes=classes, y=y_train_seq)
+class_weights = dict(zip(classes, weights))
+print(f"Class weights: {class_weights}")
 
-# -----------------------------
-# Neural Network
-# -----------------------------
+# LSTM Neural Network
+print("\nBuilding LSTM model...")
 model = Sequential([
-    Dense(64, activation="relu", input_shape=(X_train_bal.shape[1],)),
+    LSTM(64, input_shape=(WINDOW_SIZE, len(feature_cols))),
+    Dropout(0.3),
     Dense(32, activation="relu"),
     Dense(3, activation="softmax")
 ])
@@ -74,31 +74,26 @@ model.compile(
     metrics=["accuracy"]
 )
 
-print("Training model...")
-
+print("Training LSTM model...")
 model.fit(
-    X_train_bal,
-    y_train_bal,
+    X_train_seq,
+    y_train_seq,
     epochs=15,
     batch_size=256,
+    class_weight=class_weights,
     verbose=1
 )
 
-# -----------------------------
 # Save model + encoder
-# -----------------------------
-print("Saving model...")
+print("\nSaving artifacts...")
+model.save("model_lstm.h5")
+print("✓ Saved model_lstm.h5")
 
-model.save("model.h5")
+with open("label_encoder.pkl", "wb") as f:
+    pickle.dump(encoder, f)
+print("✓ Saved label_encoder.pkl")
 
-with open("label_encoder.pkl","wb") as f:
-    pickle.dump(encoder,f)
-
-# save test dataset for testing.py
 test_df.to_csv("test_data.csv", index=False)
+print("✓ Saved test_data.csv")
 
-print("Training complete.")
-print("Saved:")
-print(" - model.h5")
-print(" - label_encoder.pkl")
-print(" - test_data.csv")
+print("\nTraining complete.")
