@@ -1,31 +1,32 @@
 import pandas as pd
+import pickle
+from sklearn.preprocessing import StandardScaler
 
 print("Loading labeled data...")
 df = pd.read_csv("labeled.csv")
 
-print("Creating price column from high...")
-df["price"] = df["high"]
+# Preserve non-feature columns
+meta_cols = ["date", "time", "label", "open", "high", "low", "close", "volume"]
+features = df.drop(columns=meta_cols)
 
-print("Dropping unwanted columns...")
-df = df.drop(columns=["open", "high", "low", "close", "volume"])
+print("Normalizing features with StandardScaler...")
+scaler = StandardScaler()
+features_norm = pd.DataFrame(
+    scaler.fit_transform(features),
+    columns=features.columns,
+    index=features.index
+)
 
-print("Separating metadata and labels...")
-date_time = df[["date", "time"]]
-price = df["price"]
-labels = df["label"]
-
-features = df.drop(columns=["date", "time", "price", "label"])
-
-print("Normalizing feature columns (z-score)...")
-features_norm = (features - features.mean()) / features.std()
-
-print("Reconstructing final dataset...")
+# Reconstruct dataframe
 df_norm = pd.concat(
-    [date_time, price, features_norm, labels],
+    [df[["date", "time", "high", "label"]].rename(columns={"high": "price"}), features_norm],
     axis=1
 )
 
-print("Saving normalized dataset...")
+print("Saving normalized data...")
 df_norm.to_csv("normalised_labels.csv", index=False)
 
-print("Done. Saved to normalised_labels.csv")
+print("Saving scaler...")
+with open("scaler.pkl", "wb") as f:
+    pickle.dump(scaler, f)
+print("✓ Saved scaler.pkl")
