@@ -1,5 +1,5 @@
 """
-Live Trading Pipeline
+Live Trading Pipeline with FlatTrade Integration
 Continuously fetches 1-minute candles, computes features, predicts actions, and executes trades.
 """
 
@@ -10,12 +10,16 @@ import pickle
 import logging
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 import requests
+from dotenv import load_dotenv
 
 from tensorflow.keras.models import load_model
-from flattrade_client import FlatTradeClient
-from add_features_live import compute_features, get_feature_columns
+from src.live_trading.api_client import FlatTradeClient
+from src.live_trading.features import compute_features, get_feature_columns
+
+# Load environment variables from .env file
+load_dotenv()
 
 # ========================
 # Configuration & Logging
@@ -24,22 +28,32 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler("live_trader.log"),
+        logging.FileHandler("artifacts/logs/live_trader.log"),
         logging.StreamHandler()
     ]
 )
 
+# Configuration from environment or defaults
 WINDOW_SIZE = 15
-SYMBOL = "NSE_EQ|INE062A01020"  # Reliance on NSE
-QUANTITY = 1
-STATE_FILE = "trade_state.json"
+SYMBOL = os.getenv("TRADING_SYMBOL", "RELIANCE")  # Trading symbol without exchange prefix
+QUANTITY = int(os.getenv("TRADING_QUANTITY", "1"))
+STATE_FILE = "artifacts/state/trade_state.json"
 MAX_ROLLING_SIZE = 200  # Keep last 200 candles in memory
+
+# FlatTrade API credentials from .env
+FLATTRADE_API_KEY = os.getenv("FLATTRADE_API_KEY", "").strip()
+
+# Paths to model artifacts
+MODEL_PATH = "models/lstm/model_lstm.h5"
+SCALER_PATH = "artifacts/scalers/scaler.pkl"
+ENCODER_PATH = "artifacts/models/label_encoder.pkl"
 
 # ========================
 # State Management
 # ========================
 def load_state():
     """Load trading state from disk."""
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r") as f:
@@ -55,16 +69,19 @@ def get_initial_state():
     return {
         "state": "NEUTRAL",
         "entry_price": 0.0,
-        "last_action_time": None
+        "last_action_time": None,
+        "total_trades": 0,
+        "session_start": datetime.now().isoformat()
     }
 
 
 def save_state(state):
     """Save trading state to disk."""
     try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
         with open(STATE_FILE, "w") as f:
             json.dump(state, f, indent=2)
-        logging.info(f"State saved: {state['state']}")
+        logging.debug(f"State saved: {state['state']}")
     except Exception as e:
         logging.error(f"Error saving state: {e}")
 
@@ -77,15 +94,26 @@ def get_latest_candle():
     Fetch the latest 1-minute candle from Upstox.
 
     Returns:
-        dict: Candle data with OHLCV and timestamp
+        list: Candle data [timestamp, open, high, low, close, volume]
     """
     try:
+        # Map symbol to Upstox instrument key
+        symbol_map = {
+            "RELIANCE": "NSE_EQ|INE062A01020",
+            "TCS": "NSE_EQ|INE002A01015",
+            "INFY": "NSE_EQ|INE040A01013",
+            "HDFC": "NSE_EQ|INE001A01015",
+        }
+
+        instrument_key = symbol_map.get(SYMBOL, f"NSE_EQ|{SYMBOL}")
+
         url = "https://service.upstox.com/chart/open/v3/candles"
         params = {
-            "instrumentKey": SYMBOL,
+            "instrumentKey": instrument_key,
             "interval": "I1",  # 1-minute interval
             "limit": 2  # Get last 2 candles
         }
+
         r = requests.get(url, params=params, timeout=10)
         r.raise_for_status()
 
@@ -123,13 +151,23 @@ def prefetch_historical_candles(num_candles=100):
         pd.DataFrame: DataFrame with OHLCV data and computed features
     """
     try:
-        logging.info(f"Prefetching {num_candles} historical candles...")
+        symbol_map = {
+            "RELIANCE": "NSE_EQ|INE062A01020",
+            "TCS": "NSE_EQ|INE002A01015",
+            "INFY": "NSE_EQ|INE040A01013",
+            "HDFC": "NSE_EQ|INE001A01015",
+        }
+
+        instrument_key = symbol_map.get(SYMBOL, f"NSE_EQ|{SYMBOL}")
+
+        logging.info(f"Prefetching {num_candles} historical candles for {SYMBOL}...")
         url = "https://service.upstox.com/chart/open/v3/candles"
         params = {
-            "instrumentKey": SYMBOL,
+            "instrumentKey": instrument_key,
             "interval": "I1",
             "limit": num_candles
         }
+
         r = requests.get(url, params=params, timeout=15)
         r.raise_for_status()
 
@@ -143,9 +181,10 @@ def prefetch_historical_candles(num_candles=100):
         # Build DataFrame from candles
         records = []
         for candle in reversed(candles):  # Reverse to chronological order
+            candle_time = datetime.fromisoformat(candle[0])
             records.append({
-                "date": datetime.fromisoformat(candle[0]).date(),
-                "time": datetime.fromisoformat(candle[0]).time(),
+                "date": candle_time.date(),
+                "time": candle_time.time(),
                 "open": float(candle[1]),
                 "high": float(candle[2]),
                 "low": float(candle[3]),
@@ -154,7 +193,7 @@ def prefetch_historical_candles(num_candles=100):
             })
 
         df = pd.DataFrame(records)
-        logging.info(f"Prefetched {len(df)} candles")
+        logging.info(f"✓ Prefetched {len(df)} candles")
         return df
 
     except Exception as e:
@@ -230,58 +269,62 @@ def execute_action(action, state, client):
     # State machine logic
     if current_state == "NEUTRAL":
         if action == "BUY":
-            logging.info(f"Sending BUY order for {QUANTITY} shares...")
+            logging.info(f"Sending BUY order for {QUANTITY} shares of {SYMBOL}...")
             res = client.execute_market_buy(SYMBOL, QUANTITY)
-            if res.get("status") == "success":
+            if client.is_order_successful(res):
                 state["state"] = "LONG"
-                state["entry_price"] = 0.0  # Would be set from order response
+                state["entry_price"] = 0.0
                 state["last_action_time"] = datetime.now().isoformat()
+                state["total_trades"] = state.get("total_trades", 0) + 1
                 save_state(state)
-                logging.info("✓ Position: LONG")
+                logging.info(f"✓ Position: LONG (Order ID: {client.get_order_id(res)})")
             else:
                 logging.error(f"Buy order failed: {res}")
 
         elif action == "SELL":
-            logging.info(f"Sending SHORT order for {QUANTITY} shares...")
+            logging.info(f"Sending SHORT order for {QUANTITY} shares of {SYMBOL}...")
             res = client.execute_market_sell(SYMBOL, QUANTITY)
-            if res.get("status") == "success":
+            if client.is_order_successful(res):
                 state["state"] = "SHORT"
                 state["entry_price"] = 0.0
                 state["last_action_time"] = datetime.now().isoformat()
+                state["total_trades"] = state.get("total_trades", 0) + 1
                 save_state(state)
-                logging.info("✓ Position: SHORT")
+                logging.info(f"✓ Position: SHORT (Order ID: {client.get_order_id(res)})")
             else:
                 logging.error(f"Sell order failed: {res}")
 
     elif current_state == "LONG":
         if action == "SELL":
-            logging.info(f"Sending SELL (close) order for {QUANTITY} shares...")
+            logging.info(f"Sending SELL (close) order for {QUANTITY} shares of {SYMBOL}...")
             res = client.execute_market_sell(SYMBOL, QUANTITY)
-            if res.get("status") == "success":
+            if client.is_order_successful(res):
                 state["state"] = "NEUTRAL"
                 state["entry_price"] = 0.0
                 state["last_action_time"] = datetime.now().isoformat()
+                state["total_trades"] = state.get("total_trades", 0) + 1
                 save_state(state)
-                logging.info("✓ Position closed: NEUTRAL")
+                logging.info(f"✓ Position closed: NEUTRAL (Order ID: {client.get_order_id(res)})")
             else:
                 logging.error(f"Close order failed: {res}")
         else:
-            logging.info("Already LONG, ignoring non-SELL action")
+            logging.debug("Already LONG, ignoring non-SELL action")
 
     elif current_state == "SHORT":
         if action == "BUY":
-            logging.info(f"Sending BUY (cover) order for {QUANTITY} shares...")
+            logging.info(f"Sending BUY (cover) order for {QUANTITY} shares of {SYMBOL}...")
             res = client.execute_market_buy(SYMBOL, QUANTITY)
-            if res.get("status") == "success":
+            if client.is_order_successful(res):
                 state["state"] = "NEUTRAL"
                 state["entry_price"] = 0.0
                 state["last_action_time"] = datetime.now().isoformat()
+                state["total_trades"] = state.get("total_trades", 0) + 1
                 save_state(state)
-                logging.info("✓ Position covered: NEUTRAL")
+                logging.info(f"✓ Position covered: NEUTRAL (Order ID: {client.get_order_id(res)})")
             else:
                 logging.error(f"Cover order failed: {res}")
         else:
-            logging.info("Already SHORT, ignoring non-BUY action")
+            logging.debug("Already SHORT, ignoring non-BUY action")
 
     return state
 
@@ -294,32 +337,53 @@ def main():
     Main live trading loop.
     Runs continuously, waking up at the start of each minute.
     """
-    logging.info("="*60)
-    logging.info("Starting Live Trader")
-    logging.info("="*60)
+    logging.info("="*70)
+    logging.info("LIVE TRADING SYSTEM - STARTING")
+    logging.info("="*70)
+
+    # Check configuration
+    logging.info(f"Configuration:")
+    logging.info(f"  Symbol: {SYMBOL}")
+    logging.info(f"  Quantity: {QUANTITY}")
+    logging.info(f"  API Key: {'Configured' if FLATTRADE_API_KEY else 'NOT SET (Demo mode)'}")
+    logging.info(f"  Model: {MODEL_PATH}")
+    logging.info(f"  Scaler: {SCALER_PATH}")
 
     # Load models and artifacts
     try:
-        logging.info("Loading models and artifacts...")
-        model = load_model("model_lstm.h5")
-        with open("scaler.pkl", "rb") as f:
+        logging.info("\nLoading models and artifacts...")
+        if not os.path.exists(MODEL_PATH):
+            logging.error(f"Model file not found: {MODEL_PATH}")
+            logging.error("Run 'python scripts/run_training.py' to train the model")
+            return
+
+        model = load_model(MODEL_PATH)
+        with open(SCALER_PATH, "rb") as f:
             scaler = pickle.load(f)
-        with open("label_encoder.pkl", "rb") as f:
+        with open(ENCODER_PATH, "rb") as f:
             encoder = pickle.load(f)
-        logging.info("✓ Models and artifacts loaded")
+        logging.info("✓ Models and artifacts loaded successfully")
     except FileNotFoundError as e:
         logging.error(f"Missing required file: {e}")
-        logging.error("Ensure model_lstm.h5, scaler.pkl, and label_encoder.pkl exist")
+        return
+    except Exception as e:
+        logging.error(f"Error loading models: {e}")
         return
 
     # Initialize FlatTrade client
-    client = FlatTradeClient(api_key="YOUR_API_KEY", api_secret="YOUR_API_SECRET")
+    try:
+        client = FlatTradeClient(api_key=FLATTRADE_API_KEY)
+        logging.info("✓ FlatTrade client initialized")
+    except Exception as e:
+        logging.error(f"Error initializing FlatTrade client: {e}")
+        return
 
     # Load initial state
     state = load_state()
     logging.info(f"Initial State: {state['state']}")
 
     # Prefetch historical data for rolling indicators
+    logging.info(f"\nInitializing trading window...")
     df_rolling = prefetch_historical_candles(num_candles=100)
     if df_rolling.empty:
         logging.warning("Could not prefetch historical data, starting with empty rolling window")
@@ -327,28 +391,35 @@ def main():
 
     feature_cols = get_feature_columns()
 
+    logging.info("="*70)
+    logging.info("LIVE TRADING STARTED - Waiting for market data...")
+    logging.info("="*70)
+
     # Main execution loop
     iteration = 0
     try:
         while True:
             iteration += 1
-            logging.info(f"\n--- Iteration {iteration} ---")
 
             # 1. Sleep until next minute
             now = datetime.now()
             seconds_to_next_minute = 60 - now.second
-            logging.info(f"Sleeping {seconds_to_next_minute}s until next minute boundary...")
-            time.sleep(seconds_to_next_minute + 2)  # +2s buffer for candle to close
+            logging.debug(f"[Iteration {iteration}] Sleeping {seconds_to_next_minute}s until next minute...")
+            time.sleep(seconds_to_next_minute + 1)  # +1s buffer for candle to close
 
             try:
                 # 2. Fetch latest candle
                 raw_candle = get_latest_candle()
                 if raw_candle is None:
-                    logging.warning("Failed to fetch candle, skipping this iteration")
+                    logging.warning("[Iteration {iteration}] Failed to fetch candle, skipping...")
                     continue
 
                 # Convert candle to DataFrame row
                 candle_time = datetime.fromisoformat(raw_candle[0])
+                candle_price = float(raw_candle[4])  # Close price
+
+                logging.info(f"[{candle_time.strftime('%H:%M:%S')}] Candle: O={raw_candle[1]} H={raw_candle[2]} L={raw_candle[3]} C={candle_price}")
+
                 new_row = pd.DataFrame([{
                     "date": candle_time.date(),
                     "time": candle_time.time(),
@@ -371,7 +442,7 @@ def main():
 
                 # 5. Prepare input for LSTM
                 if len(df_with_features) < WINDOW_SIZE:
-                    logging.warning(
+                    logging.debug(
                         f"Not enough data yet ({len(df_with_features)} < {WINDOW_SIZE}), "
                         "skipping prediction"
                     )
@@ -386,7 +457,7 @@ def main():
                 # Reshape for LSTM (1, window_size, num_features)
                 X_live = np.expand_dims(X_norm, axis=0)
 
-                logging.info(f"Input shape: {X_live.shape}")
+                logging.debug(f"Input shape: {X_live.shape}")
 
                 # 6. Predict
                 action = predict_action(model, X_live, encoder)
@@ -399,19 +470,18 @@ def main():
                 continue
 
     except KeyboardInterrupt:
-        logging.info("\nLive trader stopped by user")
+        logging.info("\n" + "="*70)
+        logging.info("LIVE TRADING STOPPED BY USER")
+        logging.info("="*70)
     except Exception as e:
         logging.error(f"Unexpected error: {e}", exc_info=True)
     finally:
-        logging.info("="*60)
-        logging.info("Live Trader Stopped")
+        logging.info("="*70)
+        logging.info("LIVE TRADER SHUTDOWN")
         logging.info(f"Final State: {state['state']}")
-        logging.info("="*60)
+        logging.info(f"Total Trades: {state.get('total_trades', 0)}")
+        logging.info("="*70)
 
 
 if __name__ == "__main__":
-    # Uncomment to run:
-    # main()
-
-    # For now, just verify the script structure
-    logging.info("Live trader script ready. Call main() to start trading.")
+    main()
