@@ -6,8 +6,16 @@ import seaborn as sns
 
 from sklearn.feature_selection import mutual_info_classif
 
+# Handle both direct execution and wrapper script execution
+if os.path.exists("data/normalised_labels.csv"):
+    filepath = "data/normalised_labels.csv"
+elif os.path.exists("normalised_labels.csv"):
+    filepath = "normalised_labels.csv"
+else:
+    raise FileNotFoundError("normalised_labels.csv not found in data/ or current directory")
+
 print("Loading dataset...")
-df = pd.read_csv("normalised_labels.csv")
+df = pd.read_csv(filepath)
 
 # -----------------------------
 # Encode labels
@@ -43,7 +51,7 @@ print(mi_df)
 # -----------------------------
 # Save MI bar plot
 # -----------------------------
-os.makedirs("analysis_plots",exist_ok=True)
+os.makedirs("data/analysis_plots",exist_ok=True)
 
 plt.figure(figsize=(10,6))
 sns.barplot(
@@ -55,7 +63,7 @@ sns.barplot(
 
 plt.title("Feature Importance (Mutual Information)")
 plt.tight_layout()
-plt.savefig("analysis_plots/feature_MI_ranking.png")
+plt.savefig("data/analysis_plots/feature_MI_ranking.png")
 plt.close()
 
 # -----------------------------
@@ -76,7 +84,7 @@ sns.heatmap(
 
 plt.title("Feature Correlation Matrix")
 plt.tight_layout()
-plt.savefig("analysis_plots/correlation_heatmap.png")
+plt.savefig("data/analysis_plots/correlation_heatmap.png")
 plt.close()
 
 # -----------------------------
@@ -115,10 +123,10 @@ final_cols = ["date","time","price"] + selected + ["label"]
 final_df = df[final_cols]
 
 print("Saving final_data.csv...")
-final_df.to_csv("final_data.csv",index=False)
+final_df.to_csv("data/final_data.csv",index=False)
 
 print("\nPipeline complete.")
 print("Saved:")
-print(" - analysis_plots/feature_MI_ranking.png")
-print(" - analysis_plots/correlation_heatmap.png")
-print(" - final_data.csv")
+print(" - data/analysis_plots/feature_MI_ranking.png")
+print(" - data/analysis_plots/correlation_heatmap.png")
+print(" - data/final_data.csv")
