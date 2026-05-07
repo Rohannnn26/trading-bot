@@ -3,8 +3,15 @@ import numpy as np
 import pickle
 import tensorflow as tf
 
+def create_sequences(X, window_size):
+    Xs = []
+    for i in range(len(X) - window_size):
+        Xs.append(X.iloc[i : i + window_size].values)
+    return np.array(Xs)
+
+
 print("Loading model...")
-model = tf.keras.models.load_model("model.h5")
+model = tf.keras.models.load_model("model_lstm.keras")
 
 print("Loading encoder...")
 with open("label_encoder.pkl","rb") as f:
@@ -17,12 +24,18 @@ df["date"] = pd.to_datetime(df["date"], format="%Y-%m-%d")
 
 feature_cols = [c for c in df.columns if c not in ["date","time","price","label"]]
 
-X_test = df[feature_cols]
+WINDOW_SIZE = 30
+
+X_test_raw = df[feature_cols]
+
+print("Creating test sequences...")
+X_test_seq = create_sequences(X_test_raw, WINDOW_SIZE)
+
+print(f"Test sequence shape: {X_test_seq.shape}")
 
 print("Predicting...")
-pred_probs = model.predict(X_test, verbose=0)
+pred_probs = model.predict(X_test_seq, verbose=0)
 pred_classes = np.argmax(pred_probs, axis=1)
-
 pred_labels = encoder.inverse_transform(pred_classes)
 
 # -----------------------------
@@ -31,12 +44,13 @@ pred_labels = encoder.inverse_transform(pred_classes)
 state = "NEUTRAL"
 profit = 0.0
 
-for i in range(len(df)):
+start_index = WINDOW_SIZE
+
+for i in range(start_index, len(df)):
 
     price = df.iloc[i]["price"]
     date = df.iloc[i]["date"]
-    action = pred_labels[i]
-
+    action = pred_labels[i - WINDOW_SIZE]  # <-- KEY FIX
     # detect day change
     if i > 0:
         prev_date = df.iloc[i-1]["date"]
