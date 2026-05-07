@@ -14,8 +14,15 @@ params = {
 IST = timezone(timedelta(hours=5, minutes=30))
 
 session = requests.Session()
+now = datetime.now(IST)
 
-start_timestamp = int(time.time() * 1000)
+# go back 1 day (safe anchor)
+anchor_time = now - timedelta(days=1)
+
+# align to market time
+anchor_time = anchor_time.replace(hour=15, minute=0, second=0, microsecond=0)
+
+start_timestamp = int(anchor_time.timestamp() * 1000)
 
 # open csv once
 with open("raw_stock.csv", "w", newline="") as f:
